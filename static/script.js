@@ -319,7 +319,9 @@ document.addEventListener('DOMContentLoaded', () => {
         document.getElementById('claimDisplayText').innerText = lastClaim;
 
 
-        // Fix map loading issue by initializing only when visible
+        // Initialize map when first shown; always call invalidateSize after
+        // because the container was hidden (display:none) so Leaflet doesn't
+        // know its real dimensions until it becomes visible.
         if (!spreadMap) {
             spreadMap = L.map('spreadMap').setView([20.5937, 78.9629], 4);
             L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
@@ -327,11 +329,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 subdomains: 'abcd',
                 maxZoom: 19
             }).addTo(spreadMap);
-        } else {
-            setTimeout(() => {
-                spreadMap.invalidateSize();
-            }, 300);
         }
+        // Always invalidate after a tick so the DOM has rendered
+        setTimeout(() => spreadMap.invalidateSize(), 200);
 
         const verdictBanner = document.getElementById('verdictBanner');
         const isFake = data.verdict.toLowerCase() === 'fake';
@@ -353,14 +353,14 @@ document.addEventListener('DOMContentLoaded', () => {
             document.getElementById('confidenceBar').style.width = confPercent;
         }, 100);
 
-        document.getElementById('explanationText').innerText = data.explanation || "No explanation provided.";
-        document.getElementById('truthText').innerText = data.truth || "No truth overview provided.";
+        document.getElementById('explanationText').innerText = (data.explanation && data.explanation.trim()) ? data.explanation : "Explanation unavailable — try again.";
+        document.getElementById('truthText').innerText = (data.truth && data.truth.trim()) ? data.truth : "Truth data unavailable — try again.";
         
-        if (data.breakdown) {
-            document.getElementById('statSource').innerText = data.breakdown.source_reliability || 'N/A';
-            document.getElementById('statConsistency').innerText = data.breakdown.factual_consistency || 'N/A';
-            document.getElementById('statFallacy').innerText = data.breakdown.logical_fallacies || 'None';
-        }
+        // Always populate breakdown (show N/A if data missing, never leave "Loading...")
+        const bd = data.breakdown || {};
+        document.getElementById('statSource').innerText = bd.source_reliability || 'N/A';
+        document.getElementById('statConsistency').innerText = bd.factual_consistency || 'N/A';
+        document.getElementById('statFallacy').innerText = bd.logical_fallacies || 'None';
         
         if (data.ui_headers) {
             document.getElementById('headerWhyFake').innerText = data.ui_headers.why_fake || 'Why is it Fake?';

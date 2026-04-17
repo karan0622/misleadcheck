@@ -1,17 +1,29 @@
-import sys
+from flask import Flask, request, jsonify, render_template
+from flask_cors import CORS
 import requests
 import json
 import os
+import re
+from datetime import datetime, timezone, timedelta
+from urllib.parse import urlparse
 from dotenv import load_dotenv
+
 load_dotenv()  # reads .env file
-from flask import Flask, request, jsonify, render_template
 
 app = Flask(__name__)
+CORS(app) # Enable CORS for all routes
 
 HUGGINGFACE_API_KEY = os.environ.get("HUGGINGFACE_API_KEY", "")
 TAVILY_API_KEY      = os.environ.get("TAVILY_API_KEY", "")
 GROQ_API_KEY        = os.environ.get("GROQ_API_KEY", "")
 SERPAPI_KEY         = os.environ.get("SERPAPI_KEY", "")
+
+# Groq model fallback chain — tried in order; next used if rate-limited or error
+GROQ_MODELS = [
+    "llama-3.3-70b-versatile",   # primary: best quality
+    "llama-3.1-8b-instant",      # fallback 1: separate TPD quota, fast
+    "gemma2-9b-it",              # fallback 2: separate quota
+]
 
 # ── Source Trust Lists ────────────────────────────────────────────────────
 # WHITELIST: Trusted, reliable sources. Higher priority = more results read.
@@ -438,7 +450,7 @@ Claim: "{claim}"
 Live Web Sources (from trusted outlets only):
 {sources_text}
 
-Carefully reason step-by-step and then return a single JSON object with these exact keys:
+Carefully reason step-by-step and then return a single JSON object with EXACTLY these keys:
 
 1. "confidence_score": A float between 0.50 and 0.99 representing how confident you are in your verdict.
    - Use values ABOVE 0.95 when the evidence is overwhelming and unambiguous.
@@ -451,19 +463,20 @@ Carefully reason step-by-step and then return a single JSON object with these ex
 2. "verdict_direction": Either "fake" or "real" — your definitive judgment on the claim.
 
 3. "explanation": A 2-3 sentence explanation of why this claim is either real, fake, or heavily misleading.
+
 4. "truth": A 1-2 sentence statement of what the verifiable truth actually is.
-5. "breakdown": A nested JSON object with three keys:
+
+5. "breakdown": A nested JSON object with exactly three string keys:
    - "source_reliability" (string score or rating, e.g. "80%" or "Low")
    - "factual_consistency" (string score or rating, e.g. "High" or "40%")
    - "logical_fallacies" (string naming any fallacies, e.g. "None" or "Strawman")
-6. "mutations": A nested JSON object with Hindi and Bengali translations of the claim:
+
+6. "mutations": A nested JSON object with exactly three keys:
    - "original" (object with "text" as the exact original claim)
    - "hindi" (object with "text" translated to Hindi)
    - "bengali" (object with "text" translated to Bengali)
-7. "spread_locations": Leave this as an empty array []. Real location data will be injected separately.
-8. "spread_timeline": Leave this as an empty array []. Real timeline will be injected separately.
-9. REMOVED_PLACEHOLDER_IGNORE:
-10. "ui_headers": A JSON object containing translations into the claim's language:
+
+7. "ui_headers": A JSON object containing UI label translations into the claim's detected language:
     - "verdict" (Translate "Likely Fake" or "Verified Real" based on verdict_direction)
     - "why_fake" (Translate "Why is it Fake?" or "Why is it Real?")
     - "actual_truth" (Translate "The Actual Truth")
@@ -477,61 +490,73 @@ Carefully reason step-by-step and then return a single JSON object with these ex
     - "language_mutations" (Translate "Known Mutations")
 
 **IMPORTANT LANGUAGE RULE:**
-Detect the language the Claim is written in. Your "explanation", "truth", "breakdown" values, AND "ui_headers" MUST be written entirely in that exact same language!
+Detect the language the Claim is written in. Your "explanation", "truth", all values inside "breakdown", AND all values inside "ui_headers" MUST be written entirely in that exact same language!
 
-Return pure JSON ONLY with keys: "confidence_score", "verdict_direction", "explanation", "truth", "breakdown", "mutations", "ui_headers". No markdown.
+Return ONLY a raw JSON object with these 7 keys: "confidence_score", "verdict_direction", "explanation", "truth", "breakdown", "mutations", "ui_headers". No markdown, no code fences, no extra keys.
 """
-    try:
-        response = requests.post(url, headers=headers, json={
-            "model": "llama-3.3-70b-versatile",
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.3,
-            "response_format": {"type": "json_object"}
-        }, timeout=45)
+    def make_mutation(obj, fallback_text):
+        text = obj.get("text", fallback_text) if isinstance(obj, dict) else fallback_text
+        link = f"https://www.google.com/search?q={requests.utils.quote(text)}"
+        return {"text": text, "link": link}
 
-        resp_json = response.json()
-        if 'choices' not in resp_json:
-            print(f"Groq returned no choices. Full response: {resp_json}")
-            raise KeyError('choices')
+    last_error = None
+    for model_name in GROQ_MODELS:
+        try:
+            print(f"Trying Groq model: {model_name}")
+            response = requests.post(url, headers=headers, json={
+                "model": model_name,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.3,
+                "response_format": {"type": "json_object"}
+            }, timeout=45)
 
-        content = resp_json['choices'][0]['message']['content']
-        parsed = json.loads(content)
-        breakdown_data = parsed.get("breakdown", {})
-        ui_headers = parsed.get("ui_headers", {})
+            resp_json = response.json()
+            if 'choices' not in resp_json:
+                err_type = resp_json.get('error', {}).get('type', '')
+                err_msg  = resp_json.get('error', {}).get('message', str(resp_json))[:120]
+                print(f"Groq model {model_name} failed ({err_type}): {err_msg}")
+                last_error = err_msg
+                continue  # try next model
 
-        # Build real mutation links using Google search URLs
-        raw_mutations = parsed.get("mutations", {})
-        def make_mutation(obj, fallback_text):
-            text = obj.get("text", fallback_text) if isinstance(obj, dict) else fallback_text
-            link = f"https://www.google.com/search?q={requests.utils.quote(text)}"
-            return {"text": text, "link": link}
-        mutations = {
-            "original": make_mutation(raw_mutations.get("original", {}), claim),
-            "hindi":    make_mutation(raw_mutations.get("hindi", {}), "अनुवाद उपलब्ध नहीं"),
-            "bengali":  make_mutation(raw_mutations.get("bengali", {}), "অনুবাদ উপলব্ধ নয়"),
-        }
+            content = resp_json['choices'][0]['message']['content']
+            parsed = json.loads(content)
+            breakdown_data = parsed.get("breakdown", {})
+            ui_headers = parsed.get("ui_headers", {})
 
-        llm_confidence = float(parsed.get("confidence_score", 0.85))
-        llm_confidence = max(0.50, min(0.99, llm_confidence))
-        verdict_direction = parsed.get("verdict_direction", "fake").lower()
+            # Build mutation links
+            raw_mutations = parsed.get("mutations", {})
+            mutations = {
+                "original": make_mutation(raw_mutations.get("original", {}), claim),
+                "hindi":    make_mutation(raw_mutations.get("hindi", {}), "अनुवाद उपलब्ध नहीं"),
+                "bengali":  make_mutation(raw_mutations.get("bengali", {}), "অনুবাদ উপলব্ধ নয়"),
+            }
 
-        return (
-            parsed.get("explanation", "No explanation available."),
-            parsed.get("truth", "Truth data unavailable."),
-            breakdown_data,
-            ui_headers,
-            mutations,
-            llm_confidence,
-            verdict_direction
-        )
-    except Exception as e:
-        print(f"Groq API Error: {e}")
-        return "Analysis failed. Please try again.", "Could not retrieve truth data.", {}, {}, {}, 0.75, "fake"
+            llm_confidence = float(parsed.get("confidence_score", 0.85))
+            llm_confidence = max(0.50, min(0.99, llm_confidence))
+            verdict_direction = parsed.get("verdict_direction", "fake").lower()
+            print(f"Groq model {model_name} succeeded.")
+
+            return (
+                parsed.get("explanation", "No explanation available."),
+                parsed.get("truth", "Truth data unavailable."),
+                breakdown_data,
+                ui_headers,
+                mutations,
+                llm_confidence,
+                verdict_direction
+            )
+        except Exception as e:
+            print(f"Groq model {model_name} exception: {e}")
+            last_error = str(e)
+            continue
+
+    print(f"All Groq models failed. Last error: {last_error}")
+    return "Analysis failed. Please try again.", "Could not retrieve truth data.", {}, {}, {}, 0.75, "fake"
 
 @app.route('/api/analyze', methods=['POST'])
 def analyze_claim():
-    data = request.json
-    claim = data.get('claim', '')
+    data = request.get_json(silent=True) or {}
+    claim = data.get('claim', '').strip()
 
     if not claim:
         return jsonify({"error": "No claim provided"}), 400
@@ -622,20 +647,29 @@ def translate_results():
 
 Return ONLY pure JSON with the exact same JSON structure. Do not write any markdown blocks.
 """
-    try:
-        response = requests.post(url, headers=headers, json={
-            "model": "llama-3.3-70b-versatile",
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.2,
-            "response_format": {"type": "json_object"}
-        }, timeout=45)
-        
-        content = response.json()['choices'][0]['message']['content']
-        parsed = json.loads(content)
-        return jsonify(parsed)
-    except Exception as e:
-        print(f"Translation Error: {e}")
-        return jsonify({"error": "Failed to translate."}), 500
+    last_err = None
+    for model_name in GROQ_MODELS:
+        try:
+            response = requests.post(url, headers=headers, json={
+                "model": model_name,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.2,
+                "response_format": {"type": "json_object"}
+            }, timeout=45)
+            resp_json = response.json()
+            if 'choices' not in resp_json:
+                last_err = resp_json.get('error', {}).get('message', str(resp_json))[:120]
+                print(f"Translate model {model_name} failed: {last_err}")
+                continue
+            content = resp_json['choices'][0]['message']['content']
+            parsed = json.loads(content)
+            return jsonify(parsed)
+        except Exception as e:
+            print(f"Translate model {model_name} exception: {e}")
+            last_err = str(e)
+            continue
+    print(f"All translation models failed: {last_err}")
+    return jsonify({"error": "Failed to translate."}), 500
 
 if __name__ == '__main__':
     port = int(os.environ.get("PORT", 3000))
